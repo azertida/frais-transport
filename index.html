@@ -334,6 +334,17 @@ input[type=file]{display:none}
   </div>
 </div>
 
+<!-- feuille impression : le second appui lance l'impression -->
+<div class="feuille" id="feuilleImpr" role="dialog" aria-modal="true" aria-labelledby="titreImpr">
+  <div class="poignee"></div>
+  <h2 id="titreImpr">Dossier prêt</h2>
+  <p class="aide">Appuie sur « Lancer l'impression » pour ouvrir l'aperçu.</p>
+  <div class="duo">
+    <button class="btn creux" id="iAnnuler">Annuler</button>
+    <button class="btn" id="iLancer">Lancer l'impression</button>
+  </div>
+</div>
+
 <!-- feuille en-tête -->
 <!-- feuille bienvenue -->
 <div class="feuille bienvenue" id="feuilleBienvenue" role="dialog" aria-modal="true" aria-labelledby="titreBienvenue">
@@ -611,6 +622,7 @@ const ouvrirFeuille = f=>{ voile.classList.add("on"); f.classList.add("on"); };
 function fermerFeuilles(){
   voile.classList.remove("on"); fAchat.classList.remove("on"); fType.classList.remove("on");
   document.getElementById("feuilleBienvenue").classList.remove("on");
+  document.getElementById("feuilleImpr").classList.remove("on");
   brouillonAchat = null; brouillonType = null;
 }
 voile.onclick = fermerFeuilles;
@@ -774,8 +786,12 @@ document.getElementById("tSupprimer").onclick = async ()=>{
    Impression et exports
    ======================================================= */
 /* Attendre que toutes les captures soient décodées avant d'ouvrir l'impression :
-   sinon Safari peut imprimer des cadres vides. */
-async function imprimer(html){
+   sinon Safari peut imprimer des cadres vides.
+   Sur iPhone, Safari ignore window.print() s'il ne suit pas directement un appui :
+   le dossier est donc préparé ici, puis l'impression part du bouton « Lancer
+   l'impression », appelé sans aucune attente. « apres » s'exécute à ce moment-là. */
+let apresImpression = null;
+async function imprimer(html, apres){
   const zone = document.getElementById("impression");
   zone.innerHTML = html;
   const imgs = [...zone.querySelectorAll("img")];
@@ -785,9 +801,21 @@ async function imprimer(html){
       img.onload = img.onerror = ()=>ok();
     }))
   ));
-  await new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok)));
-  window.print();
+  apresImpression = apres || null;
+  ouvrirFeuille(document.getElementById("feuilleImpr"));
 }
+document.getElementById("iLancer").onclick = ()=>{
+  voile.classList.remove("on");
+  document.getElementById("feuilleImpr").classList.remove("on");
+  window.print();
+  const apres = apresImpression; apresImpression = null;
+  if(apres) apres();
+};
+document.getElementById("iAnnuler").onclick = ()=>{
+  apresImpression = null;
+  document.getElementById("impression").innerHTML = "";
+  fermerFeuilles();
+};
 
 /* Formulaire officiel « Intervention dans les frais de déplacement par le biais
    de transports en commun ». L'appli remplit le mois, le tableau, le montant et
@@ -887,18 +915,18 @@ function marquerImprimes(liste, message){
 
 function imprimerPlanche(liste, marquer){
   if(!liste.length){ dire("Aucune image de justificatif à imprimer."); return; }
-  imprimer(planchesHtml(liste));
-  if(marquer) marquerImprimes(liste);
+  imprimer(planchesHtml(liste), marquer ? ()=>marquerImprimes(liste) : null);
 }
 
 document.getElementById("imprDossier").onclick = ()=>{
   const liste = duMois();
   if(!liste.length){ dire("Aucun achat pour ce mois."); return; }
   const images = liste.filter(estImage);
-  imprimer(formulaireHtml(liste) + planchesHtml(images));
-  if(images.length) marquerImprimes(images, "Dossier sorti. Les justificatifs images sont marqués joints.");
   const pdfs = liste.filter(a=>estPdf(a) && !a.imprime).length;
-  if(pdfs) setTimeout(()=>dire(pdfs+" PDF restent à imprimer à part, plus bas dans le récap."), 3400);
+  imprimer(formulaireHtml(liste) + planchesHtml(images), ()=>{
+    if(images.length) marquerImprimes(images, "Dossier sorti. Les justificatifs images sont marqués joints.");
+    if(pdfs) setTimeout(()=>dire(pdfs+" PDF restent à imprimer à part, plus bas dans le récap."), 3400);
+  });
 };
 document.querySelectorAll("#parPage button").forEach(b=>{
   b.onclick = async ()=>{
