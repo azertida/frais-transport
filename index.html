@@ -338,10 +338,10 @@ input[type=file]{display:none}
 <div class="feuille" id="feuilleImpr" role="dialog" aria-modal="true" aria-labelledby="titreImpr">
   <div class="poignee"></div>
   <h2 id="titreImpr">Dossier prêt</h2>
-  <p class="aide">Appuie sur « Lancer l'impression » pour ouvrir l'aperçu.</p>
+  <p class="aide">Le dossier s'ouvre dans une page à part. Imprime-le depuis le bouton Partager → Imprimer (ou enregistre-le en PDF).</p>
   <div class="duo">
     <button class="btn creux" id="iAnnuler">Annuler</button>
-    <button class="btn" id="iLancer">Lancer l'impression</button>
+    <button class="btn" id="iLancer">Ouvrir le dossier</button>
   </div>
 </div>
 
@@ -785,6 +785,39 @@ document.getElementById("tSupprimer").onclick = async ()=>{
 /* =======================================================
    Impression et exports
    ======================================================= */
+/* iPhone, appli lancée depuis l'icône : window.print() n'y fait plus rien.
+   Le dossier est donc assemblé en une page autonome (styles d'impression,
+   captures intégrées), ouverte à part comme les PDF : Partager → Imprimer.
+   La page est prête avant l'appui, pour que window.open parte directement du geste. */
+const lireDataUrl = blob => new Promise(ok=>{
+  const r = new FileReader(); r.onload = ()=>ok(r.result); r.onerror = ()=>ok(""); r.readAsDataURL(blob);
+});
+let urlDossier = null;
+async function preparerPage(){
+  const zone = document.getElementById("impression");
+  const copie = zone.cloneNode(true);
+  copie.removeAttribute("id");
+  const imgs = [...copie.querySelectorAll("img")];
+  await Promise.all(imgs.map(async img=>{
+    try{ img.src = await lireDataUrl(await (await fetch(img.src)).blob()); }catch(e){}
+  }));
+  const styles = document.querySelector("style").textContent
+    .replace("#impression{display:none}","")
+    .replace("@media print{","@media all{")
+    .replace(/#impression/g,".dossier");
+  const html = `<!doctype html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Frais de transport — ${esc(nomMois(moisAffiche))}</title>
+<style>${styles}
+.consigne{font:15px/1.4 -apple-system,system-ui,sans-serif;background:#fff6dc;border:1px solid #e0c98a;
+  border-radius:10px;padding:10px 12px;margin:10px}
+@media print{.consigne{display:none}}</style></head><body>
+<p class="consigne">Pour imprimer : bouton Partager → Imprimer. Tu peux aussi l'enregistrer en PDF depuis Partager.</p>
+<div class="dossier">${copie.innerHTML}</div></body></html>`;
+  if(urlDossier) URL.revokeObjectURL(urlDossier);
+  urlDossier = URL.createObjectURL(new Blob([html],{type:"text/html"}));
+}
+
 /* Attendre que toutes les captures soient décodées avant d'ouvrir l'impression :
    sinon Safari peut imprimer des cadres vides.
    Sur iPhone, Safari ignore window.print() s'il ne suit pas directement un appui :
@@ -801,13 +834,14 @@ async function imprimer(html, apres){
       img.onload = img.onerror = ()=>ok();
     }))
   ));
+  await preparerPage();
   apresImpression = apres || null;
   ouvrirFeuille(document.getElementById("feuilleImpr"));
 }
 document.getElementById("iLancer").onclick = ()=>{
   voile.classList.remove("on");
   document.getElementById("feuilleImpr").classList.remove("on");
-  window.print();
+  if(!urlDossier || !window.open(urlDossier, "_blank")) window.print();
   const apres = apresImpression; apresImpression = null;
   if(apres) apres();
 };
