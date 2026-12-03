@@ -338,10 +338,10 @@ input[type=file]{display:none}
 <div class="feuille" id="feuilleImpr" role="dialog" aria-modal="true" aria-labelledby="titreImpr">
   <div class="poignee"></div>
   <h2 id="titreImpr">Dossier prêt</h2>
-  <p class="aide">Le dossier s'ouvre dans une page à part. Imprime-le depuis le bouton Partager → Imprimer (ou enregistre-le en PDF).</p>
+  <p class="aide">Le PDF est prêt. Dans la feuille de partage, choisis Imprimer, ou Enregistrer dans Fichiers.</p>
   <div class="duo">
     <button class="btn creux" id="iAnnuler">Annuler</button>
-    <button class="btn" id="iLancer">Ouvrir le dossier</button>
+    <button class="btn" id="iLancer">Partager le PDF</button>
   </div>
 </div>
 
@@ -368,6 +368,7 @@ input[type=file]{display:none}
 <div class="msg" id="msg" role="status" aria-live="polite"></div>
 <div id="impression"></div>
 
+<script src="jspdf.umd.min.js"></script>
 <script>
 "use strict";
 
@@ -785,128 +786,267 @@ document.getElementById("tSupprimer").onclick = async ()=>{
 /* =======================================================
    Impression et exports
    ======================================================= */
-/* iPhone, appli lancée depuis l'icône : window.print() n'y fait plus rien.
-   Le dossier est donc assemblé en une page autonome (styles d'impression,
-   captures intégrées), ouverte à part comme les PDF : Partager → Imprimer.
-   La page est prête avant l'appui, pour que window.open parte directement du geste. */
-const lireDataUrl = blob => new Promise(ok=>{
-  const r = new FileReader(); r.onload = ()=>ok(r.result); r.onerror = ()=>ok(""); r.readAsDataURL(blob);
-});
-let urlDossier = null;
-async function preparerPage(){
-  const zone = document.getElementById("impression");
-  const copie = zone.cloneNode(true);
-  copie.removeAttribute("id");
-  const imgs = [...copie.querySelectorAll("img")];
-  await Promise.all(imgs.map(async img=>{
-    try{ img.src = await lireDataUrl(await (await fetch(img.src)).blob()); }catch(e){}
-  }));
-  const styles = document.querySelector("style").textContent
-    .replace("#impression{display:none}","")
-    .replace("@media print{","@media all{")
-    .replace(/#impression/g,".dossier");
-  const html = `<!doctype html><html lang="fr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Frais de transport — ${esc(nomMois(moisAffiche))}</title>
-<style>${styles}
-.consigne{font:15px/1.4 -apple-system,system-ui,sans-serif;background:#fff6dc;border:1px solid #e0c98a;
-  border-radius:10px;padding:10px 12px;margin:10px}
-@media print{.consigne{display:none}}</style></head><body>
-<p class="consigne">Pour imprimer : bouton Partager → Imprimer. Tu peux aussi l'enregistrer en PDF depuis Partager.</p>
-<div class="dossier">${copie.innerHTML}</div></body></html>`;
-  if(urlDossier) URL.revokeObjectURL(urlDossier);
-  urlDossier = URL.createObjectURL(new Blob([html],{type:"text/html"}));
-}
+/* Sur iPhone, l'appli lancée depuis l'icône n'imprime plus (window.print() ne fait rien).
+   L'appli fabrique donc elle-même un vrai PDF (bibliothèque jsPDF, fichier jspdf.umd.min.js
+   du dépôt), puis ouvre la feuille de partage de l'iPhone : Imprimer, Enregistrer dans Fichiers…
+   Le PDF est prêt avant l'appui sur « Partager le PDF », car le partage doit partir
+   directement du geste. Si le partage échoue, le PDF est téléchargé. */
 
-/* Attendre que toutes les captures soient décodées avant d'ouvrir l'impression :
-   sinon Safari peut imprimer des cadres vides.
-   Sur iPhone, Safari ignore window.print() s'il ne suit pas directement un appui :
-   le dossier est donc préparé ici, puis l'impression part du bouton « Lancer
-   l'impression », appelé sans aucune attente. « apres » s'exécute à ce moment-là. */
-let apresImpression = null;
-async function imprimer(html, apres){
-  const zone = document.getElementById("impression");
-  zone.innerHTML = html;
-  const imgs = [...zone.querySelectorAll("img")];
-  await Promise.all(imgs.map(img=>
-    (img.decode ? img.decode() : Promise.resolve()).catch(()=>new Promise(ok=>{
-      if(img.complete) return ok();
-      img.onload = img.onerror = ()=>ok();
-    }))
-  ));
-  await preparerPage();
-  apresImpression = apres || null;
-  ouvrirFeuille(document.getElementById("feuilleImpr"));
-}
-document.getElementById("iLancer").onclick = ()=>{
-  voile.classList.remove("on");
-  document.getElementById("feuilleImpr").classList.remove("on");
-  if(!urlDossier || !window.open(urlDossier, "_blank")) window.print();
-  const apres = apresImpression; apresImpression = null;
-  if(apres) apres();
-};
-document.getElementById("iAnnuler").onclick = ()=>{
-  apresImpression = null;
-  document.getElementById("impression").innerHTML = "";
-  fermerFeuilles();
-};
-
-/* Formulaire officiel « Intervention dans les frais de déplacement par le biais
+/* Le formulaire officiel « Intervention dans les frais de déplacement par le biais
    de transports en commun ». L'appli remplit le mois, le tableau, le montant et
    le nombre d'annexes. Identité, matricule, service, date, signature et visa
    restent en blanc : ils se complètent à la main.
-   Le tableau a 9 lignes ; au-delà, un second feuillet est imprimé. */
+   Le tableau a 9 lignes ; au-delà, un second feuillet est produit. */
 const LIGNES_FORMULAIRE = 9;
-const montantNu = n => new Intl.NumberFormat("fr-BE",{minimumFractionDigits:2,maximumFractionDigits:2}).format(n||0);
+/* Les polices de base du PDF ne connaissent pas les espaces fines insécables de fr-BE */
+const pdfTxt = s => String(s??"").replace(/[  ]/g," ");
+const montantNu = n => pdfTxt(new Intl.NumberFormat("fr-BE",{minimumFractionDigits:2,maximumFractionDigits:2}).format(n||0));
+const euroPdf   = n => pdfTxt(euro(n));
 const dateCourte = s => s.slice(8,10)+"/"+s.slice(5,7)+"/"+s.slice(0,4);
 
-function formulaireHtml(liste){
-  const total   = liste.reduce((s,a)=>s+Number(a.prix||0),0);
+/* A4 en millimètres */
+const PW = 210, MG = 16, LARGEUR = PW - 2*MG;
+
+function texteGras(doc, morceaux, x, y){
+  /* morceaux : [[texte, gras?], …] écrits à la suite sur une ligne */
+  for(const [t,g] of morceaux){
+    doc.setFont("helvetica", g ? "bold" : "normal");
+    doc.text(t, x, y); x += doc.getTextWidth(t);
+  }
+  doc.setFont("helvetica","normal");
+}
+function pointilles(doc, x1, x2, y){
+  doc.setLineDashPattern([0.6,0.8],0); doc.setLineWidth(0.35);
+  doc.line(x1, y, x2, y);
+  doc.setLineDashPattern([],0);
+}
+function paragraphe(doc, texte, y, taille, interligne){
+  doc.setFontSize(taille);
+  const lignes = doc.splitTextToSize(texte, LARGEUR);
+  doc.text(lignes, MG, y);
+  return y + lignes.length*interligne;
+}
+
+function pageFormulaire(doc, liste){
+  const total = liste.reduce((s,a)=>s+Number(a.prix||0),0);
   /* Un justificatif par achat, qu'il soit joint dans l'appli ou imprimé à part */
   const annexes = liste.length;
   const lots = [];
   for(let i=0;i<liste.length;i+=LIGNES_FORMULAIRE) lots.push(liste.slice(i,i+LIGNES_FORMULAIRE));
   if(!lots.length) lots.push([]);
+  const mois = pdfTxt(nomMois(moisAffiche));
 
-  return lots.map((lot,k)=>{
+  lots.forEach((lot,k)=>{
+    if(doc.__pages) doc.addPage();
+    doc.__pages = true;
+    doc.setTextColor(0);
+    let y = 18;
+    if(lots.length>1){
+      doc.setFont("helvetica","normal"); doc.setFontSize(8.5); doc.setTextColor(90);
+      doc.text(`Feuillet ${k+1} sur ${lots.length}`, PW-MG, y, {align:"right"});
+      doc.setTextColor(0); y += 6;
+    }
+    /* Titre : Times gras bleu, réduit si nécessaire pour tenir sur une ligne */
+    const titre = "Intervention dans les frais de déplacement par le biais de transports en commun";
+    doc.setFont("times","bold"); doc.setTextColor(31,42,92);
+    let t = 14; doc.setFontSize(t);
+    while(doc.getTextWidth(titre) > LARGEUR && t > 10){ t -= 0.25; doc.setFontSize(t); }
+    doc.text(titre, PW/2, y, {align:"center"});
+    doc.setTextColor(0); y += 12;
+
+    doc.setFont("helvetica","normal"); doc.setFontSize(10.5);
+    doc.text("Je soussigné (e)", MG, y);
+    pointilles(doc, MG+doc.getTextWidth("Je soussigné (e)")+1.5, MG+115, y);
+    const xm = PW-MG-58;
+    doc.text("Matricule :", xm, y);
+    pointilles(doc, xm+doc.getTextWidth("Matricule :")+1.5, PW-MG, y);
+    y += 7;
+    doc.text("Service :", MG, y);
+    pointilles(doc, MG+doc.getTextWidth("Service :")+1.5, MG+90, y);
+    y += 9;
+
+    /* « transports en commun » en gras dans la phrase d'engagement */
+    doc.setFontSize(10.5);
+    const avant = "déclare sur l'honneur avoir utilisé les ", gras = "transports en commun",
+          apres = " pour effectuer les déplacements de mon domicile à mon lieu de travail et inversement.";
+    texteGras(doc, [[avant,false],[gras,true]], MG, y);
+    doc.setFont("helvetica","bold"); const wl1 = doc.getTextWidth(gras); doc.setFont("helvetica","normal");
+    /* Première partie de la suite sur la même ligne si elle tient */
+    let xSuite = MG + doc.getTextWidth(avant) + wl1 + doc.getTextWidth(" ");
+    const mots = apres.trim().split(" "); let ligne = "", i = 0;
+    while(i<mots.length && xSuite + doc.getTextWidth(ligne + mots[i] + " ") <= PW-MG){ ligne += mots[i] + " "; i++; }
+    doc.text(ligne.trimEnd(), xSuite, y);
+    const suite = mots.slice(i).join(" ").trim();
+    y += 5.2;
+    if(suite){ doc.splitTextToSize(suite, LARGEUR).forEach(l=>{ doc.text(l, MG, y); y += 5.2; }); }
+    y += 3;
+
+    texteGras(doc, [["Déplacements effectués durant le mois de  ",false],[mois,true]], MG, y);
+    y += 8;
+
+    doc.setFontSize(9.5);
+    y = paragraphe(doc, "Le statut administratif et pécuniaire stipule en effet que le personnel communal non enseignant bénéficie d'une intervention dans les frais de déplacements dans la même mesure que le personnel de l'Etat. Les abonnements annuels souscrits par les membres du personnel non enseignant pour les transports en commun seront remboursés mensuellement à terme échu à raison d'1/12 du prix annuel de ces abonnements.", y, 9.5, 4.6);
+    y += 3;
+
+    doc.setFontSize(10.5);
+    const demande = "Par conséquent, je sollicite, suivant le tableau repris ci-dessous, le remboursement desdits frais, soit ";
+    const lignesDemande = doc.splitTextToSize(demande, LARGEUR);
+    lignesDemande.slice(0,-1).forEach(l=>{ doc.text(l, MG, y); y += 5.2; });
+    const derniere = lignesDemande[lignesDemande.length-1] + " ";
+    const montant = montantNu(total);
+    doc.setFont("helvetica","bold"); const wm = doc.getTextWidth(montant); doc.setFont("helvetica","normal");
+    if(MG + doc.getTextWidth(derniere) + wm + doc.getTextWidth("  €.") <= PW-MG){
+      texteGras(doc, [[derniere,false],[montant,true],["  €.",false]], MG, y);
+    } else {
+      doc.text(derniere.trimEnd(), MG, y); y += 5.2;
+      texteGras(doc, [[montant,true],["  €.",false]], MG, y);
+    }
+    y += 9;
+
+    doc.setFont("helvetica","bold"); doc.text("Certifié sincère et complet.", MG, y);
+    doc.setFont("helvetica","normal");
+    y += 12; doc.text("Le", MG+68, y);
+    y += 12; doc.text("Signature", MG+68, y);
+    y += 16;
+    texteGras(doc, [["Annexes :  ",false],[String(annexes),true]], MG, y);
+    y += 8; doc.text("Visa du Chef de Service", MG, y);
+    y += 8;
+
+    /* Tableau */
+    const cols = [20, 70, 40, 29], x0 = MG + (LARGEUR - cols.reduce((s,c)=>s+c,0))/2;
+    const hEnt = 7, hL = 7.6;
+    doc.setLineWidth(0.4); doc.setDrawColor(0);
+    const xs = cols.reduce((acc,c)=>{ acc.push(acc[acc.length-1]+c); return acc; }, [x0]);
+    const entetes = ["","Intitulé titre de transport","Période","Coût"];
+    doc.setFont("helvetica","bold"); doc.setFontSize(8.5);
+    entetes.forEach((e,j)=>{
+      doc.rect(xs[j], y, cols[j], hEnt);
+      if(e) doc.text(e, xs[j]+cols[j]/2, y+4.7, {align:"center"});
+    });
+    y += hEnt;
+    doc.setFont("helvetica","normal"); doc.setFontSize(9.5);
     const debut = k*LIGNES_FORMULAIRE;
-    const sousTotal = lot.reduce((s,a)=>s+Number(a.prix||0),0);
-    const lignes = Array.from({length:LIGNES_FORMULAIRE},(_,j)=>{
+    for(let j=0;j<LIGNES_FORMULAIRE;j++){
       const n = debut+j+1, a = lot[j];
-      if(!a) return `<tr><td class="n">${n}</td><td></td><td></td><td></td></tr>`;
-      /* Si un achat a été supprimé, le n° de ligne peut différer du n° de justificatif */
-      const renvoi = a.numero && a.numero!==n ? ` <span class="renvoi">(justificatif n° ${a.numero})</span>` : "";
-      return `<tr><td class="n">${n}</td><td>${esc(a.nom)}${renvoi}</td>
-        <td>${dateCourte(a.date)}</td><td class="p">${euro(a.prix)}</td></tr>`;
-    }).join("");
-
-    return `<div class="page formulaire">
-      ${lots.length>1 ? `<p class="feuillet">Feuillet ${k+1} sur ${lots.length}</p>` : ""}
-      <h1 class="f-titre">Intervention dans les frais de déplacement par le biais de transports en commun</h1>
-      <p class="f-id"><span>Je soussigné (e)<span class="pts l"></span></span><span>Matricule :<span class="pts c"></span></span></p>
-      <p>Service :<span class="pts m"></span></p>
-      <p>déclare sur l'honneur avoir utilisé les <b>transports en commun</b> pour effectuer les déplacements de mon domicile à mon lieu de travail et inversement.</p>
-      <p>Déplacements effectués durant le mois de <span class="rempli">${esc(nomMois(moisAffiche))}</span></p>
-      <p class="f-statut">Le statut administratif et pécuniaire stipule en effet que le personnel communal non enseignant bénéficie d'une intervention dans les frais de déplacements dans la même mesure que le personnel de l'Etat. Les abonnements annuels souscrits par les membres du personnel non enseignant pour les transports en commun seront remboursés mensuellement à terme échu à raison d'1/12 du prix annuel de ces abonnements.</p>
-      <p>Par conséquent, je sollicite, suivant le tableau repris ci-dessous, le remboursement desdits frais, soit <span class="rempli">${montantNu(total)}</span> €.</p>
-      <p class="f-certif">Certifié sincère et complet.</p>
-      <p class="f-le">Le</p>
-      <p class="f-signature">Signature</p>
-      <p>Annexes : <span class="rempli">${annexes}</span></p>
-      <p>Visa du Chef de Service</p>
-      <table class="f-table">
-        <thead><tr><th></th><th>Intitulé titre de transport</th><th>Période</th><th>Coût</th></tr></thead>
-        <tbody>${lignes}</tbody>
-      </table>
-      <div class="f-total">Total :<span class="f-case">${euro(sousTotal)}</span></div>
-    </div>`;
-  }).join("");
+      cols.forEach((c,m)=>doc.rect(xs[m], y, c, hL));
+      doc.text(String(n), xs[0]+2.5, y+5);
+      if(a){
+        /* Si un achat a été supprimé, le n° de ligne peut différer du n° de justificatif */
+        let nom = pdfTxt(a.nom);
+        if(a.numero && a.numero!==n) nom += ` (justificatif n° ${a.numero})`;
+        while(doc.getTextWidth(nom) > cols[1]-4 && nom.length>4) nom = nom.slice(0,-2)+"…";
+        doc.text(nom, xs[1]+2.5, y+5);
+        doc.text(dateCourte(a.date), xs[2]+2.5, y+5);
+        doc.text(euroPdf(a.prix), xs[4]-2.5, y+5, {align:"right"});
+      }
+      y += hL;
+    }
+    y += 6;
+    const sousTotal = lot.reduce((s,a)=>s+Number(a.prix||0),0);
+    doc.setFontSize(10.5);
+    doc.rect(xs[3]-6, y, cols[3]+6, 8);
+    doc.text("Total :", xs[3]-10, y+5.5, {align:"right"});
+    doc.setFont("helvetica","bold");
+    doc.text(euroPdf(sousTotal), xs[4]-2.5, y+5.5, {align:"right"});
+    doc.setFont("helvetica","normal");
+  });
 }
+
+const MISE_EN_PAGE = {2:{cols:2,rangs:1}, 4:{cols:2,rangs:2}, 6:{cols:2,rangs:3}};
+let parPage = 4;
+
+/* Capture → JPEG + dimensions, pour la placer sans la déformer */
+function imagePourPdf(a){
+  return new Promise(ok=>{
+    const img = new Image();
+    img.onload = ()=>{
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0,0,c.width,c.height);
+      x.drawImage(img,0,0);
+      ok({src:c.toDataURL("image/jpeg",0.9), w:c.width, h:c.height});
+    };
+    img.onerror = ()=>ok(null);
+    img.src = urlPhoto(a);
+  });
+}
+
+async function pagesJustificatifs(doc, liste){
+  const mep = MISE_EN_PAGE[parPage] || MISE_EN_PAGE[4];
+  const parFeuille = mep.cols*mep.rangs;
+  const pages = Math.ceil(liste.length/parFeuille);
+  const mois = pdfTxt(nomMois(moisAffiche));
+  const gap = 4, haut = 36, bas = 283;
+  const wCase = (LARGEUR - gap*(mep.cols-1))/mep.cols;
+  const hCase = (bas - haut - gap*(mep.rangs-1))/mep.rangs;
+  for(let i=0;i<liste.length;i+=parFeuille){
+    if(doc.__pages) doc.addPage();
+    doc.__pages = true;
+    doc.setTextColor(0); doc.setFont("helvetica","bold"); doc.setFontSize(15);
+    doc.text(`Justificatifs — ${mois}`, MG, 20);
+    doc.setFont("helvetica","normal"); doc.setFontSize(9.5); doc.setTextColor(70);
+    doc.text(`Les numéros renvoient aux lignes du formulaire. Page ${i/parFeuille+1} sur ${pages}.`, MG, 27);
+    doc.setTextColor(0);
+    const lot = liste.slice(i,i+parFeuille);
+    for(let j=0;j<lot.length;j++){
+      const a = lot[j];
+      const cx = MG + (j%mep.cols)*(wCase+gap), cy = haut + Math.floor(j/mep.cols)*(hCase+gap);
+      doc.setDrawColor(150); doc.setLineWidth(0.3); doc.rect(cx, cy, wCase, hCase);
+      const legende = pdfTxt(`N° ${a.numero} · ${a.date.slice(8,10)}/${a.date.slice(5,7)} · ${a.nom} · ${euro(a.prix)}`);
+      const im = await imagePourPdf(a);
+      const wMax = wCase-4, hMax = hCase-12;
+      if(im){
+        const r = Math.min(wMax/im.w, hMax/im.h);
+        const w = im.w*r, h = im.h*r;
+        doc.addImage(im.src, "JPEG", cx+2+(wMax-w)/2, cy+2+(hMax-h)/2, w, h);
+      }
+      doc.setFont("helvetica","bold"); doc.setFontSize(8.5);
+      doc.text(doc.splitTextToSize(legende, wMax)[0], cx+2, cy+hCase-4);
+      doc.setFont("helvetica","normal");
+    }
+  }
+}
+
+/* Prépare le PDF, puis ouvre la feuille « Dossier prêt ».
+   « apres » s'exécute une fois le PDF partagé (ou téléchargé). */
+let fichierPdf = null, apresImpression = null;
+async function preparerPdf(formulaire, images, apres){
+  if(!window.jspdf){ dire("Le module PDF n'est pas chargé. Vérifie ta connexion et rouvre l'appli."); return; }
+  dire("Préparation du PDF…");
+  try{
+    const doc = new window.jspdf.jsPDF({unit:"mm", format:"a4"});
+    if(formulaire) pageFormulaire(doc, formulaire);
+    if(images && images.length) await pagesJustificatifs(doc, images);
+    const nom = `Frais de transport - ${pdfTxt(nomMois(moisAffiche))}.pdf`;
+    fichierPdf = new File([doc.output("blob")], nom, {type:"application/pdf"});
+  }catch(e){
+    dire("Le PDF n'a pas pu être fabriqué."); console.error(e); return;
+  }
+  apresImpression = apres || null;
+  ouvrirFeuille(document.getElementById("feuilleImpr"));
+}
+document.getElementById("iLancer").onclick = ()=>{
+  if(!fichierPdf) return;
+  const f = fichierPdf, apres = apresImpression;
+  voile.classList.remove("on");
+  document.getElementById("feuilleImpr").classList.remove("on");
+  const fini = ()=>{ apresImpression = null; if(apres) apres(); };
+  const secours = ()=>{ telecharger(f.name, f, "application/pdf"); dire("PDF téléchargé."); fini(); };
+  if(navigator.canShare && navigator.canShare({files:[f]})){
+    navigator.share({files:[f], title:f.name})
+      .then(fini)
+      .catch(err=>{ if(err && err.name==="AbortError") return; secours(); });
+  } else secours();
+};
+document.getElementById("iAnnuler").onclick = ()=>{
+  apresImpression = null; fichierPdf = null;
+  fermerFeuilles();
+};
 
 document.getElementById("imprRecap").onclick = ()=>{
   const liste = duMois();
   if(!liste.length){ dire("Aucun achat à imprimer pour ce mois."); return; }
-  imprimer(formulaireHtml(liste));
+  preparerPdf(liste, []);
 };
 
 async function ouvrirPdf(id){
@@ -914,26 +1054,6 @@ async function ouvrirPdf(id){
   window.open(urlPhoto(a), "_blank");
   a.imprime = true; await ecrire("achats", a); rendre();
   dire("Imprime-le depuis le partage, puis agrafe-le. Décoche si l'impression a échoué.");
-}
-
-const MISE_EN_PAGE = {2:{cols:2,hmax:"205mm"}, 4:{cols:2,hmax:"98mm"}, 6:{cols:2,hmax:"62mm"}};
-let parPage = 4;
-
-function planchesHtml(liste){
-  const mep = MISE_EN_PAGE[parPage] || MISE_EN_PAGE[4];
-  let html = "";
-  const pages = Math.ceil(liste.length/parPage);
-  for(let i=0;i<liste.length;i+=parPage){
-    const page = liste.slice(i,i+parPage);
-    html += `<div class="page">
-      <h1>Justificatifs — ${esc(nomMois(moisAffiche))}</h1>
-      <p class="ss">Les numéros renvoient aux lignes du formulaire. Page ${i/parPage+1} sur ${pages}.</p>
-      <div class="planche" style="--cols:${mep.cols};--hmax:${mep.hmax}">${page.map(a=>`<figure>
-        <img src="${urlPhoto(a)}" alt="">
-        <figcaption>N° ${a.numero} · ${a.date.slice(8,10)}/${a.date.slice(5,7)} · ${esc(a.nom)} · ${euro(a.prix)}</figcaption>
-      </figure>`).join("")}</div></div>`;
-  }
-  return html;
 }
 
 function marquerImprimes(liste, message){
@@ -949,7 +1069,7 @@ function marquerImprimes(liste, message){
 
 function imprimerPlanche(liste, marquer){
   if(!liste.length){ dire("Aucune image de justificatif à imprimer."); return; }
-  imprimer(planchesHtml(liste), marquer ? ()=>marquerImprimes(liste) : null);
+  preparerPdf(null, liste, marquer ? ()=>marquerImprimes(liste) : null);
 }
 
 document.getElementById("imprDossier").onclick = ()=>{
@@ -957,7 +1077,7 @@ document.getElementById("imprDossier").onclick = ()=>{
   if(!liste.length){ dire("Aucun achat pour ce mois."); return; }
   const images = liste.filter(estImage);
   const pdfs = liste.filter(a=>estPdf(a) && !a.imprime).length;
-  imprimer(formulaireHtml(liste) + planchesHtml(images), ()=>{
+  preparerPdf(liste, images, ()=>{
     if(images.length) marquerImprimes(images, "Dossier sorti. Les justificatifs images sont marqués joints.");
     if(pdfs) setTimeout(()=>dire(pdfs+" PDF restent à imprimer à part, plus bas dans le récap."), 3400);
   });
